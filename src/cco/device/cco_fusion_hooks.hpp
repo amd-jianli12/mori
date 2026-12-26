@@ -51,7 +51,7 @@
 
 // The hooks' ABI version. A bitcode carries it in the name of the function
 // below, and the bindings check that name before they call a hook in it.
-#define CCO_FUSION_ABI_VERSION 2
+#define CCO_FUSION_ABI_VERSION 3
 #define CCO_FUSION_ABI_SYMBOL_(v) cco_fusion_abi_v##v
 #define CCO_FUSION_ABI_SYMBOL(v) CCO_FUSION_ABI_SYMBOL_(v)
 CCO_DEV int CCO_FUSION_ABI_SYMBOL(CCO_FUSION_ABI_VERSION)() { return CCO_FUSION_ABI_VERSION; }
@@ -674,6 +674,55 @@ CCO_DEV int cco_fusion_ag_gemm_wait_tile(uint64_t win, int rank, int epoch, int 
         FusionAddrGeneric(win, rank, flagOff) + static_cast<uint64_t>(src * maxChunks + chunk) * 4,
         static_cast<uint32_t>(epoch));
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+  }
+  __syncthreads();
+  return 0;
+}
+// The poster for cco_fusion_ag_gemm_wait_rows. Block-cooperative (block 0's
+// lanes 0..ws-1 but rank act): lane p pushes this rank's payload to peer p, one
+// put per chunk on queue qid, each with a trailing remote signal; no quiet, so
+// it returns at once and the gathers can be started long before the GEMM that
+// reads them. The signal counters are per (source, queue) and count every chunk
+// the queue carries, so the consumer counts from a base: the chunks the source
+// had posted on the queue before this gather's.
+CCO_DEV int cco_fusion_ag_gemm_post_signal(uint64_t dc, uint64_t win, int rank, int ws, int chunks,
+                                           int qid, CCO_FUSION_SEG_PARAMS(0),
+                                           CCO_FUSION_SEG_PARAMS(1)) {
+  const int tid = threadIdx.x;
+  if (blockIdx.x == 0 && tid < ws && tid != rank) {
+    __threadfence_system();  // the caller wrote the payload with an ordinary kernel
+    Sdma sdma{*AsDevComm(dc)};
+    for (int c = 0; c < chunks; ++c)
+      FusionPutChunk<true>(sdma, win, tid, CCO_FUSION_SEG(0), CCO_FUSION_SEG(1), c, qid);
+  }
+  return 0;
+}
+// The gate keyed by rows of the gathered operand, for bands that are not whole
+// tiles (FSDP's weight gathers: a weight of 5,120 rows over 8 ranks is bands of
+// 640), on the poster's remote signals rather than flags, so the poster never
+// waits (cco_fusion_ag_gemm_post_signal). Source s holds rows [s * bandRows, (s + 1) * bandRows),
+// posted in chunks of chunkRows rows, one remote signal per chunk on queue qid in chunk order, so
+// chunk c has landed once s's signal counter is past the base at sigBaseOff + 4 s (the chunks s
+// had posted on the queue before this gather's) by c + 1.
+// Block-cooperative, before the first load of rows [lo, hi): thread 0 spins on every remote source
+// touching them until its counter covers the last chunk they need, then, with acquire, a
+// system-scope acquire fence (an operand in a cached window; an uncached one is read from memory,
+// where the copy engine wrote it before the signal); the block meets at a barrier either way.
+CCO_DEV int cco_fusion_ag_gemm_wait_rows(uint64_t dc, uint64_t win, int rank, int lo, int hi,
+                                         int bandRows, int chunkRows, int qid, uint64_t sigBaseOff,
+                                         int acquire) {
+  if (threadIdx.x == 0) {
+    Sdma sdma{*AsDevComm(dc)};
+    for (int src = lo / bandRows; src <= (hi - 1) / bandRows; ++src) {
+      if (src == rank) continue;
+      const int bandLo = src * bandRows;
+      const int last = ((hi < bandLo + bandRows ? hi : bandLo + bandRows) - bandLo - 1) / chunkRows;
+      const uint32_t target = FusionLocalLoad(FusionAddrGeneric(
+                                  win, rank, sigBaseOff + static_cast<uint64_t>(src) * 4)) +
+                              static_cast<uint32_t>(last) + 1u;
+      FusionSpinReach(reinterpret_cast<uint64_t>(sdma.signalSlot(src, qid)), target);
+    }
+    if (acquire) __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
   }
   __syncthreads();
   return 0;
