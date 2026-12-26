@@ -121,7 +121,7 @@ Triton consumer gates per tile (`a2a_gemm_wait_tile`), before the mainloop.
 | GEMM + all-reduce / reduce-scatter (`gemm_ar`) | `gemm_ar_tile_m` / `_n` | | `gemm_ar_tile_done` |
 | GEMM + all-gather (`gemm_ag`) | `rowmajor_tile_m` / `_n` | `credit_begin` | `gemm_ag_tile_done` |
 | GEMM + all-to-all (`gemm_a2a`) | `gemm_a2a_tile_m` / `_n`, or `sched_code` (a host-built order) | `credit_begin` | `gemm_a2a_tile_done` |
-| all-gather + GEMM (`ag_gemm`) | `ag_gemm_tile_m` / `_n` | `ag_gemm_epoch`, `ag_gemm_post` (block 0 posts), then `ag_gemm_wait_tile` | |
+| all-gather + GEMM (`ag_gemm`) | `ag_gemm_tile_m` / `_n` | `ag_gemm_epoch`, `ag_gemm_post` (block 0 posts), then `ag_gemm_wait_tile`; or `ag_gemm_post_signal` then `ag_gemm_wait_rows` (bands that are not whole tiles, a poster that does not wait) | |
 | all-to-all + GEMM (`a2a_gemm`) | `a2a_gemm_tile_m` / `_n` | `a2a_gemm_post`, then `a2a_gemm_wait_tile` (per tile) or `a2a_gemm_wait_band` (per K segment, wave-level) | `a2a_gemm_drain` |
 
 All names carry the `cco_fusion_` prefix. One hook per role and operator,
@@ -141,6 +141,23 @@ whose arguments cover the operator's options:
   store their staged C write-through and pass `none`.
 - `ag_gemm_wait_tile`: keyed by the row tile, so it serves the hook's walk and a
   GEMM's own order alike.
+- `ag_gemm_wait_rows` (ABI v3): keyed by rows `[lo, hi)` of the gathered
+  operand, for bands that are not whole tiles, such as FSDP's weight shards (a
+  weight of 5,120 rows over 8 ranks is bands of 640): a tile waits for every
+  remote source its rows touch, of one band or two, until that source's
+  remote-signal counter covers the last chunk they need. It pairs with
+  `ag_gemm_post_signal` (ABI v3: one payload to every peer, a signal per chunk
+  on the queue the caller names, no wait in the poster), so the gathers can be
+  posted by a kernel of their own long before the GEMM. The counters are per
+  (source, queue) and count every chunk the queue carries, so the caller keeps
+  at `sig_base_off` the base a gather's chunks count from: the chunks each
+  source had posted on the queue before them. Gluon's `ag_gemm` lets its
+  sites share a queue, whose copy engine then moves their gathers one after
+  another in the order they start, and takes each base from the queue's
+  running count, the same on every rank. `acquire` adds the system-scope acquire
+  fence a cached operand needs; an operand in an uncached window is read from
+  memory, where the copy engine wrote it before the signal, so it passes 0 and
+  its tiles keep their L2.
 
 ## The payload
 

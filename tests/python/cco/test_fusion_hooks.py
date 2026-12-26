@@ -94,6 +94,19 @@ def ag_gemm_wait_tile_band(block_m, rank, mt_local, mtpc):
     return None if src == rank else (src, (block_m % mt_local) // mtpc)
 
 
+def ag_gemm_wait_rows_counts(lo, hi, band_rows, chunk_rows, rank):
+    """The (src, signals past the snapshot) cco_fusion_ag_gemm_wait_rows waits
+    for, for rows [lo, hi) of the gathered operand."""
+    counts = []
+    for src in range(lo // band_rows, (hi - 1) // band_rows + 1):
+        if src == rank:
+            continue
+        band_lo = src * band_rows
+        last = (min(hi, band_lo + band_rows) - band_lo - 1) // chunk_rows
+        counts.append((src, last + 1))
+    return counts
+
+
 def a2a_gemm_tile(t, tiles, nb):
     """cco_fusion_a2a_gemm_tile_m / _n: row-major, block 0 on the last tile."""
     u = (t + tiles - 1) % tiles
@@ -190,6 +203,28 @@ def test_agg_walk_own_rows_first_and_gates_agree(ws, mt_local, chunks, nb):
         ]
         keys = [(c, (s - rank - 1) % ws) for s, c in order]
         assert keys == sorted(keys)
+
+
+@pytest.mark.parametrize(
+    "rows,ws,chunk_rows",
+    [(13696, 8, 512), (5120, 8, 256), (5120, 8, 640), (1600, 4, 256)],
+)
+def test_ag_wait_rows_waits_until_the_last_remote_chunk_of_its_rows(
+    rows, ws, chunk_rows
+):
+    # Chunks land in order on one queue, so a count past the last chunk the
+    # rows touch covers every earlier one.
+    band_rows = rows // ws
+    for rank in range(ws):
+        for lo in range(0, rows, 256):
+            hi = min(lo + 256, rows)
+            got = ag_gemm_wait_rows_counts(lo, hi, band_rows, chunk_rows, rank)
+            last = {}
+            for r in range(lo, hi):
+                if r // band_rows != rank:
+                    src, chunk = r // band_rows, (r % band_rows) // chunk_rows
+                    last[src] = max(last.get(src, -1), chunk)
+            assert got == sorted((s, c + 1) for s, c in last.items()), (rank, lo)
 
 
 @pytest.mark.parametrize("tiles,nb", [(64, 8), (7, 7), (30, 5)])
@@ -309,7 +344,11 @@ def test_segment_args_and_validation():
 # fails test_abi_version_covers_the_signatures until the version is bumped (here,
 # in ops.py's FUSION_ABI_VERSION and in the C++'s CCO_FUSION_ABI_VERSION) and the
 # new fingerprint is recorded under it.
-ABI_FINGERPRINTS = {1: "2f46f3f51c21ea71", 2: "d3d0769105a86374"}
+ABI_FINGERPRINTS = {
+    1: "2f46f3f51c21ea71",
+    2: "d3d0769105a86374",
+    3: "4c33d5eb7e0edaf7",
+}
 
 
 def _hooks_source():
@@ -419,6 +458,7 @@ def test_the_segment_fields_come_from_the_sources_macro():
     assert [m.split(":")[0] for m in fusion_abi.registry_mismatches(swapped)] == [
         "cco_fusion_a2a_gemm_post",
         "cco_fusion_ag_gemm_post",
+        "cco_fusion_ag_gemm_post_signal",
         "cco_fusion_gemm_ar_tile_done",
     ]
     # Without the macro there is no order to read.
