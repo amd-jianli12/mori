@@ -25,10 +25,15 @@
 //   mori_gluon_call       one kernel: buffers, then i32 scalars;
 //   mori_gluon_cco_call   the same after the device's CCO handles;
 //   mori_gluon_cco_chain  several kernels in order, each with its own argument
-//                         recipe (CCO handles, window addresses, buffers).
+//                         recipe (CCO handles, window addresses, buffers);
+//   mori_fused_op         a fused operator named by its attributes (op and
+//                         shape), its chain resolved by a Python callback
+//                         when XLA instantiates the call, for code emitted
+//                         without the kernels in hand (an XLA pass).
 
 #include <hip/hip_runtime.h>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 
 #include <array>
 #include <cstdint>
@@ -421,6 +426,73 @@ XLA_FFI_DEFINE_HANDLER(GluonChainHandler, GluonChainImpl,
                            .RemainingRets()
                            .Attrs());
 
+// mori_fused_op: the chain's attributes come from a Python resolver (set by
+// mori.jax) given the op's name and its integer parameters; the chain then
+// runs as mori_gluon_cco_chain's. The instantiate stage runs on a thread that
+// does not hold the GIL (XLA compiles with it released).
+std::mutex resolver_mu;
+py::object* fused_resolver = nullptr;  // never destroyed: outlives the interpreter's shutdown
+
+template <typename T>
+T PyGet(const py::dict& d, const std::string& name) {
+  if (!d.contains(name.c_str()))
+    throw std::runtime_error("mori_fused_op: resolver gave no " + name);
+  return d[name.c_str()].cast<T>();
+}
+
+std::unique_ptr<GluonChainState> ChainFromPython(const py::dict& d) {
+  auto state = std::make_unique<GluonChainState>();
+  const int32_t n = PyGet<int32_t>(d, "kernels");
+  for (int32_t i = 0; i < n; ++i) {
+    const std::string k = "k" + std::to_string(i) + "_";
+    auto grid = PyGet<std::vector<int64_t>>(d, k + "grid");
+    auto scalars = PyGet<std::vector<int32_t>>(d, k + "scalars");
+    auto call = GluonCallInstantiate(
+        PyGet<std::string>(d, k + "code_object"), PyGet<std::string>(d, k + "symbol"),
+        PyGet<int32_t>(d, k + "num_warps"), PyGet<int32_t>(d, k + "warp_size"),
+        PyGet<int32_t>(d, k + "shared"), Span<const int64_t>(grid.data(), grid.size()),
+        Span<const int32_t>(scalars.data(), scalars.size()),
+        PyGet<int64_t>(d, k + "global_scratch_size"), PyGet<int64_t>(d, k + "global_scratch_align"),
+        PyGet<int64_t>(d, k + "profile_scratch_size"),
+        PyGet<int64_t>(d, k + "profile_scratch_align"));
+    if (call.has_error()) throw std::runtime_error("mori_fused_op: a kernel's attributes are bad");
+    state->kernels.push_back(ChainKernel{std::move(*call),
+                                         PyGet<std::vector<int32_t>>(d, k + "recipe"),
+                                         PyGet<std::vector<int64_t>>(d, k + "offsets")});
+  }
+  return state;
+}
+
+// The parameters an op may carry, all int64 attributes.
+const char* const kFusedParams[] = {"m",           "n",         "k",           "world",  "slot",
+                                    "data_offset", "workspace", "queue",       "chunks", "walk",
+                                    "when",        "after",     "region_bytes"};
+
+ErrorOr<std::unique_ptr<GluonChainState>> MoriFusedOpInstantiate(Dictionary attrs) try {
+  auto op = attrs.get<std::string_view>("op");
+  if (op.has_error()) return Error::InvalidArgument("mori_fused_op: no op attribute");
+  std::lock_guard<std::mutex> lock(resolver_mu);
+  if (fused_resolver == nullptr) {
+    return Error::Internal("mori_fused_op: no resolver; import mori.jax first");
+  }
+  py::gil_scoped_acquire gil;
+  py::dict params;
+  for (const char* name : kFusedParams) {
+    if (!attrs.contains(name)) continue;
+    auto v = attrs.get<int64_t>(name);
+    if (v.has_error())
+      return Error::InvalidArgument(std::string("mori_fused_op: ") + name + " is not int64");
+    params[name] = *v;
+  }
+  py::object chain = (*fused_resolver)(std::string(*op), params);
+  return ChainFromPython(chain.cast<py::dict>());
+} catch (const std::exception& e) {
+  return Error::Internal(e.what());
+}
+
+XLA_FFI_DEFINE_HANDLER(MoriFusedOpInstantiateHandler, MoriFusedOpInstantiate,
+                       Ffi::BindInstantiate().Attrs());
+
 }  // namespace
 
 namespace mori {
@@ -462,6 +534,20 @@ void RegisterXLAFFIGluon(py::module_& m) {
     d["execute"] = py::capsule(reinterpret_cast<void*>(GluonChainHandler));
     return d;
   });
+  m.def("mori_fused_op_handler", []() {
+    py::dict d;
+    d["instantiate"] = py::capsule(reinterpret_cast<void*>(MoriFusedOpInstantiateHandler));
+    d["execute"] = py::capsule(reinterpret_cast<void*>(GluonChainHandler));
+    return d;
+  });
+  m.def(
+      "mori_fused_set_resolver",
+      [](py::object resolver) {
+        std::lock_guard<std::mutex> lock(resolver_mu);
+        if (fused_resolver == nullptr) fused_resolver = new py::object();
+        *fused_resolver = std::move(resolver);
+      },
+      py::arg("resolver"));
   m.def("mori_gluon_cco_handler", []() {
     py::dict d;
     d["instantiate"] = py::capsule(reinterpret_cast<void*>(GluonCallInstantiateHandler));

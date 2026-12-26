@@ -24,6 +24,8 @@ import jax  # noqa: F401
 from mori.cpp import (
     mori_ep_handler,
     mori_ep_type_info,
+    mori_fused_op_handler,
+    mori_fused_set_resolver,
     mori_gluon_cco_handler,
     mori_gluon_chain_handler,
     mori_gluon_chain_type_info,
@@ -48,3 +50,33 @@ jax.ffi.register_ffi_type(
 jax.ffi.register_ffi_target(
     "mori_gluon_cco_chain", mori_gluon_chain_handler(), platform="ROCM"
 )
+# A fused operator named by its attributes; its chain (the type registered
+# above) is resolved by mori.jax.fused.resolve when XLA instantiates the call.
+jax.ffi.register_ffi_target("mori_fused_op", mori_fused_op_handler(), platform="ROCM")
+
+
+def _resolve(op, params):
+    from mori.jax import cco, fused
+
+    if not cco.states():
+        # Code an XLA pass emitted, before anything set CCO up: every device of
+        # the job, the control area and the data bytes the pass laid its
+        # regions out in.
+        import numpy as np
+        from jax.sharding import Mesh
+
+        from mori.ops._gluon_gemm import gemm_rs_layout
+
+        if "workspace" not in params:
+            raise ValueError(
+                f"mori_fused_op {op!r}: CCO is not set up and the call names no workspace"
+            )
+        mesh = Mesh(np.array(jax.devices()), ("fsdp",))
+        data = int(params["workspace"])
+        cco.init(
+            mesh, workspace_bytes=gemm_rs_layout.control_area() + data, sdma_queues=2
+        )
+    return fused.resolve(op, params)
+
+
+mori_fused_set_resolver(_resolve)

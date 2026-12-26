@@ -35,6 +35,7 @@ python/mori/cco/device/*
 !python/mori/cco/device/fusion.py
 !python/mori/cco/device/fusion_abi.py
 !python/mori/cco/device/aot.py
+python/mori/ops/_gluon_gemm/aot/
 
 
 # local cco experiments (not for commit)
