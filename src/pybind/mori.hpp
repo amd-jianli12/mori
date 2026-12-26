@@ -32,6 +32,7 @@ void RegisterMoriCcl(pybind11::module_& m);
 #endif
 #ifdef BUILD_XLA_FFI_OPS
 void RegisterXLAFFIOps(pybind11::module_& m);
+void RegisterXLAFFIGluon(pybind11::module_& m);
 #endif
 #ifdef MORI_BUILD_UMBP
 void RegisterMoriUmbp(pybind11::module_& m);

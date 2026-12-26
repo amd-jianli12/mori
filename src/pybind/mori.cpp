@@ -39,5 +39,6 @@ PYBIND11_MODULE(libmori_pybinds, m) {
 #endif
 #ifdef BUILD_XLA_FFI_OPS
   mori::RegisterXLAFFIOps(m);
+  mori::RegisterXLAFFIGluon(m);
 #endif
 }
