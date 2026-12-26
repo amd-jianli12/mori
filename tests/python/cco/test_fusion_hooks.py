@@ -28,10 +28,10 @@ rely on: every walk visits each tile once, in the order its op needs; every
 counter's target is the number of tiles that count on it, so the last arrival
 posts; and the chunk plan finds every row tile's chunk. It holds the registry
 (ops.py) to the C++ signatures and the ABI version to both, and checks the
-keyword binding. With a GPU and the SDMA bitcode, a Triton kernel evaluates the
-device hooks over whole grids and must agree with the mirrors, and hooks built
-from a changed copy of the source run next to the installed ones, in Triton and
-FlyDSL kernels of one process.
+keyword binding. With a GPU and the SDMA bitcode, Triton and Gluon kernels
+evaluate the device hooks over whole grids and must agree with the mirrors, and
+hooks built from a changed copy of the source run next to the installed ones, in
+Triton, Gluon and FlyDSL kernels of one process.
 """
 
 import itertools
@@ -837,3 +837,178 @@ def test_a_candidate_refuses_a_header_its_key_does_not_hash(monkeypatch, tmp_pat
         with pytest.raises(RuntimeError, match=f"{header.name} is included by"):
             fusion.compile_hooks(source, name=f"cand{n}").bitcode(arch="gfx950")
         includes.remove(header)
+
+
+# ---- the Gluon bindings ----
+
+_CANDIDATE_GLUON = None  # the candidate's Gluon module: a kernel reads it as a global
+
+
+def test_gluon_hooks_take_keyword_arguments_only():
+    pytest.importorskip("triton.experimental.gluon")
+    from types import SimpleNamespace
+
+    from mori.ir.gluon.cco import ops as gluon_ops
+
+    assert {f"fusion_{name}" for name in fusion_abi.HOOKS} <= set(gluon_ops.__all__)
+    with pytest.raises(TypeError, match="keyword arguments only"):
+        gluon_ops.fusion_gemm_ar_tile_n(0, 7, _semantic=SimpleNamespace())
+
+
+def test_gluon_hooks_check_the_bitcode_the_kernel_links(monkeypatch, tmp_path):
+    pytest.importorskip("triton.experimental.gluon")
+    from types import SimpleNamespace
+
+    from mori.cco.device import bitcode
+    from mori.ir.gluon.cco import ops as gluon_ops
+
+    checked = []
+
+    class Checked(Exception):
+        """Ends the call after the check: no kernel is being compiled here."""
+
+    def check(path, *, prefix, version):
+        checked.append((path, prefix))
+        raise Checked
+
+    def compiling(arch, **extern_libs):
+        """What a builtin sees of the kernel Gluon compiles: HIPOptions' arch
+        and extern_libs, as (name, path) pairs."""
+        options = SimpleNamespace(arch=arch, extern_libs=tuple(extern_libs.items()))
+        return SimpleNamespace(builder=SimpleNamespace(options=options))
+
+    monkeypatch.setattr(gluon_ops, "_check_fusion_bitcode", check)
+    monkeypatch.setattr(
+        bitcode, "find_cco_bitcode", lambda cov=None, *, arch=None: f"/{arch}/cco.bc"
+    )
+    monkeypatch.setattr(
+        fusion.HookLibrary,
+        "bitcode",
+        lambda self, cov=None, *, arch=None: f"/{arch}/cand.bc",
+    )
+    lib = fusion.compile_hooks(_candidate_source(tmp_path), name="cand")
+    launch = {"cco": "/linked/cco.bc", lib.prefix: "/linked/cand.bc"}
+    for hook in (gluon_ops.fusion_gemm_ar_tile_n, lib.gluon.fusion_gemm_ar_tile_n):
+        for semantic in (compiling("gfx942", **launch), compiling("gfx942")):
+            with pytest.raises(Checked):
+                hook(linear=0, n_blocks=7, _semantic=semantic)
+    assert checked == [
+        ("/linked/cco.bc", ""),
+        ("/gfx942/cco.bc", ""),
+        ("/linked/cand.bc", lib.prefix),
+        ("/gfx942/cand.bc", lib.prefix),
+    ]
+
+
+@pytest.mark.skipif(not _device_available(), reason="needs a GPU and the SDMA bitcode")
+def test_device_walk_hooks_match_the_mirrors_gluon():
+    pytest.importorskip("triton.experimental.gluon")
+    import torch
+    import triton
+    from triton.experimental import gluon
+    from triton.experimental.gluon import language as gl
+
+    from mori.ir.gluon import cco
+
+    @gluon.jit
+    def walks(
+        out, total, KIND: gl.constexpr, A: gl.constexpr, B: gl.constexpr,
+        C: gl.constexpr, D: gl.constexpr, E: gl.constexpr, F: gl.constexpr,
+        BLOCK: gl.constexpr,
+    ):  # fmt: skip
+        layout: gl.constexpr = gl.BlockedLayout([1], [64], [4], [0])
+        i = gl.program_id(0) * BLOCK + gl.arange(0, BLOCK, layout=layout)
+        ok = i < total
+        if KIND == 0:
+            m = cco.fusion_gemm_ar_tile_m(
+                linear=i, n_blocks=A, ws=B, rank=C, m_tiles_per_peer=D
+            )
+            n = cco.fusion_gemm_ar_tile_n(linear=i, n_blocks=A)
+        elif KIND == 1:
+            m = cco.fusion_rowmajor_tile_m(linear=i, n_blocks=A)
+            n = cco.fusion_rowmajor_tile_n(linear=i, n_blocks=A)
+        elif KIND == 2:
+            m = cco.fusion_gemm_a2a_tile_m(linear=i, nbp=A, ws=B, rank=C, stripe=D)
+            n = cco.fusion_gemm_a2a_tile_n(linear=i, nbp=A, ws=B, rank=C, stripe=D)
+        elif KIND == 3:
+            m = cco.fusion_ag_gemm_tile_m(
+                t=i, local_tiles=A, nb=B, mtpc=C, ws=D, rank=E, mt_local=F
+            )
+            n = cco.fusion_ag_gemm_tile_n(t=i, local_tiles=A, nb=B)
+        else:
+            m = cco.fusion_a2a_gemm_tile_m(t=i, tiles=A, nb=B)
+            n = cco.fusion_a2a_gemm_tile_n(t=i, tiles=A, nb=B)
+        gl.store(out + 2 * i, m, mask=ok)
+        gl.store(out + 2 * i + 1, n, mask=ok)
+
+    def run(kind, total, *p):
+        p = (list(p) + [0] * 6)[:6]
+        out = torch.full((2 * total,), -1, dtype=torch.int32, device="cuda")
+        walks[(triton.cdiv(total, 256),)](
+            out, total, kind, *p, BLOCK=256, num_warps=4,
+            extern_libs=cco.get_extern_libs(),
+        )  # fmt: skip
+        torch.cuda.synchronize()
+        return [tuple(x) for x in out.view(-1, 2).tolist()]
+
+    ws, rank = 8, 3
+    nb, mtpp = 28, 4
+    total = ws * mtpp * nb
+    assert run(0, total, nb, ws, rank, mtpp) == [
+        gemm_ar_tile(i, nb, ws, rank, mtpp) for i in range(total)
+    ]
+    assert run(1, 300, 12) == [rowmajor_tile(i, 12) for i in range(300)]
+    nbp, stripe, mt = 9, 3, 4
+    total = mt * ws * nbp
+    assert run(2, total, nbp, ws, rank, stripe) == [
+        gemm_a2a_tile(i, nbp, ws, rank, stripe) for i in range(total)
+    ]
+    mt_local, mtpc, nb = 4, 2, 7
+    local = mt_local * nb
+    total = ws * local
+    assert run(3, total, local, nb, mtpc, ws, rank, mt_local) == [
+        ag_gemm_tile(t, local, nb, mtpc, ws, rank, mt_local) for t in range(total)
+    ]
+    assert run(4, 64, 64, 8) == [a2a_gemm_tile(t, 64, 8) for t in range(64)]
+
+
+@pytest.mark.skipif(not _device_available(), reason="needs a GPU and the SDMA bitcode")
+def test_device_candidate_hooks_run_next_to_the_installed_ones_gluon(tmp_path):
+    pytest.importorskip("triton.experimental.gluon")
+    import torch
+    from triton.experimental import gluon
+    from triton.experimental.gluon import language as gl
+
+    from mori.ir.gluon import cco
+
+    global _CANDIDATE_GLUON
+    lib = fusion.compile_hooks(_candidate_source(tmp_path), name="cand")
+    _CANDIDATE_GLUON = lib.gluon
+
+    @gluon.jit
+    def both(out, NB: gl.constexpr, BLOCK: gl.constexpr):
+        layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
+        i = gl.arange(0, BLOCK, layout=layout)
+        gl.store(out + 2 * i, cco.fusion_gemm_ar_tile_n(linear=i, n_blocks=NB))
+        gl.store(
+            out + 2 * i + 1,
+            _CANDIDATE_GLUON.fusion_gemm_ar_tile_n(linear=i, n_blocks=NB),
+        )
+
+    @gluon.jit
+    def installed(out, NB: gl.constexpr, BLOCK: gl.constexpr):
+        layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
+        i = gl.arange(0, BLOCK, layout=layout)
+        gl.store(out + i, cco.fusion_gemm_ar_tile_n(linear=i, n_blocks=NB))
+
+    out = torch.full((128,), -1, dtype=torch.int32, device="cuda")
+    both[(1,)](out, 7, BLOCK=64, num_warps=1, extern_libs=lib.extern_libs())
+    torch.cuda.synchronize()
+    assert [tuple(p) for p in out.view(-1, 2).tolist()] == [
+        (i % 7, i % 7 + _SKEW) for i in range(64)
+    ]
+    # A kernel of the installed hooks alone, in the same process, is untouched.
+    out = torch.full((64,), -1, dtype=torch.int32, device="cuda")
+    installed[(1,)](out, 7, BLOCK=64, num_warps=1, extern_libs=cco.get_extern_libs())
+    torch.cuda.synchronize()
+    assert out.tolist() == [i % 7 for i in range(64)]

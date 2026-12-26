@@ -158,6 +158,8 @@ class HookLibrary:
     * Triton: :attr:`triton` in place of ``mori.ir.triton.cco``,
       ``H.fusion_gemm_ar_tile_done(...)`` with ``H = hooks.triton`` a global of the
       kernel's module, and the launch takes ``extern_libs=hooks.extern_libs()``.
+    * Gluon: :attr:`gluon` in place of ``mori.ir.gluon.cco``, as for Triton
+      (``H = hooks.gluon``, the same ``extern_libs``).
 
     The headers stay the installed ones (a ``cco_device_common.hpp`` beside the
     source replaces that one), and only the hooks are renamed: the source may
@@ -238,6 +240,19 @@ class HookLibrary:
             bitcode=self.bitcode,
             version=self.version,
             name=f"mori_fusion_hooks_{self.prefix[:-1]}",
+        )
+
+    @functools.cached_property
+    def gluon(self):
+        """The hooks as a module of Gluon builtins: ``fusion_<name>``."""
+        from mori.ir.gluon.cco.ops import fusion_module
+
+        return fusion_module(
+            self.hooks,
+            prefix=self.prefix,
+            bitcode=self.bitcode,
+            version=self.version,
+            name=f"mori_fusion_hooks_gluon_{self.prefix[:-1]}",
         )
 
     def extern_libs(self, arch=None) -> dict:

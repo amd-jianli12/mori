@@ -38,6 +38,7 @@ slot, so its K loop points A (and B's K columns) at each segment in turn.
 | Registry | `mori.cco.device.ops.CCO_DEVICE_FUNCTIONS`, family `sdma_fusion`: each hook's parameters (names and types), defaults and purity; `FUSION_ABI_VERSION` |
 | FlyDSL | `from mori.cco.device.flydsl import _bindings as raw_cco`; `raw_cco.cco_fusion_gemm_ar_tile_done(dc=..., win=..., ...)` |
 | Triton | `from mori.ir.triton import cco`; `cco.fusion_gemm_ar_tile_done(dc=..., win=..., ...)`, launched with `extern_libs=cco.get_extern_libs()` |
+| Gluon | `from mori.ir.gluon import cco`; the same keyword calls and `extern_libs` as Triton |
 | Host helpers | `mori.cco.device.fusion`: `Segment`, `chunk_plan_args`, `PRODUCER_FENCES`, `COUNTER_ORDERS`, `compile_hooks` |
 | Signatures | `mori.cco.device.fusion_abi`: the keyword binding, the C++ signatures, the ABI check |
 
@@ -234,6 +235,9 @@ H = hooks.triton
 ...
 H.fusion_gemm_ar_tile_done(dc=dev_comm, win=win, ...)    # in the @triton.jit kernel
 kernel[grid](..., extern_libs=hooks.extern_libs())
+
+# Gluon: the same, with hooks.gluon in an @gluon.jit kernel
+H = hooks.gluon
 ```
 
 - The copy may change any hook's body, add or drop parameters and add hooks.

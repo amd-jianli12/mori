@@ -119,6 +119,32 @@ SDMA requires a MORI build with `BUILD_CCO_SDMA=ON`, runtime
 `sdma_queue_count > 0` (0 creates no queues). GDA peers are world ranks, or GDA-team indices with
 `team=Team.GDA`; LSA/SDMA peers are LSA ranks.
 
+## Quick Start (CCO + Gluon)
+
+`mori.ir.gluon.cco` gives Gluon kernels the CCO device API with the names and
+arguments of `mori.ir.triton.cco`: the flat functions, the `DevComm`, `Window`
+and `Sdma` namespaces, and the keyword-only fusion hooks
+([docs/fused-hooks.md](../../../docs/fused-hooks.md)). Gluon compiles through
+Triton's AMD backend, so a launch takes the same `extern_libs`.
+
+```python
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
+from mori.ir.gluon import cco
+
+@gluon.jit
+def lsa_copy(dev_comm, win, peer: gl.constexpr, N: gl.constexpr):
+    layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
+    me = cco.DevComm.lsa_rank(dev_comm)
+    src = cco.Window.lsa_ptr(win, me, 0).to(gl.pointer_type(gl.uint32), bitcast=True)
+    dst = cco.Window.lsa_ptr(win, peer, 0).to(gl.pointer_type(gl.uint32), bitcast=True)
+    offs = gl.arange(0, N, layout=layout)
+    gl.store(dst + offs, gl.load(src + offs))
+
+lsa_copy[(1,)](dc.ptr, win.handle, peer=1, N=256, num_warps=1,
+               extern_libs=cco.get_extern_libs())
+```
+
 ## Quick Start (Bitcode only, no Triton)
 
 ```python

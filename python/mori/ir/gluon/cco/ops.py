@@ -1,0 +1,234 @@
+# Copyright © Advanced Micro Devices, Inc. All rights reserved.
+#
+# MIT License
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+"""Gluon builtins wrapping the CCO device API.
+
+Functions are generated from :mod:`mori.cco.device.ops`, with the names and
+arguments of :mod:`mori.ir.triton.cco`. Handles cross the boundary as
+``uint64`` values:
+
+* ``dev_comm`` is :attr:`mori.cco.DevCommHandle.ptr`.
+* a window is :attr:`mori.cco.RegisteredWindow.handle`.
+
+The fusion hooks (``fusion_*``) take keyword arguments only, named as the C++
+parameters in snake_case (:mod:`mori.cco.device.fusion_abi`), as in Triton::
+
+    cco.fusion_gemm_ar_tile_n(linear=pid, n_blocks=num_pid_n)
+"""
+
+import types
+
+from triton.experimental.gluon import language as gl
+from triton.experimental.gluon.language import _core as gl_core
+from triton.language import core as tl_core
+
+from mori.cco.device.fusion_abi import HOOKS as _FUSION_HOOKS
+from mori.cco.device.fusion_abi import bind as _bind_fusion
+from mori.cco.device.fusion_abi import check_bitcode as _check_fusion_bitcode
+from mori.cco.device.ops import (
+    CCO_DEVICE_FUNCTIONS,
+    FUSION_ABI_VERSION,
+    CoopScope,
+    GdaDoorbell,
+    GdaFlags,
+    SdmaFlags,
+    SdmaOptFlags,
+    SignalOp,
+    Team,
+    ThreadMode,
+)
+from mori.ir.triton.cco.runtime import _LIB_KEY
+
+_LIB_NAME = "libmori_cco_device"
+
+_TYPE_MAP = {
+    "int32": gl.int32,
+    "uint64": gl.uint64,
+}
+
+
+def _set_name(fn, name, meta):
+    fn.__name__ = name
+    fn.__qualname__ = name
+    fn.__doc__ = f"Gluon extern for ``{meta['symbol']}``."
+    if hasattr(fn, "fn"):
+        fn.fn.__name__ = name
+        fn.fn.__qualname__ = name
+        fn.fn.__doc__ = fn.__doc__
+
+
+def _make_extern(name: str, meta: dict):
+    symbol = meta["symbol"]
+    arg_types = tuple(_TYPE_MAP[arg] for arg in meta["args"])
+    ret_type = _TYPE_MAP[meta["ret"]]
+    is_pure = meta.get("pure", False)
+
+    @gl_core.builtin
+    def _fn(
+        *args,
+        _semantic=None,
+        _sym=symbol,
+        _at=arg_types,
+        _rt=ret_type,
+        _pure=is_pure,
+    ):
+        cast_args = [
+            gl.cast(arg, typ, _semantic=_semantic) for arg, typ in zip(args, _at)
+        ]
+        return tl_core.extern_elementwise(
+            _LIB_NAME,
+            "",
+            cast_args,
+            {_at: (_sym, _rt)},
+            is_pure=_pure,
+            _semantic=_semantic,
+        )
+
+    _set_name(_fn, name, meta)
+    return _fn
+
+
+def _make_extern_noargs(name: str, meta: dict):
+    symbol = meta["symbol"]
+    ret_type = _TYPE_MAP[meta["ret"]]
+    is_pure = meta.get("pure", False)
+
+    @gl_core.builtin
+    def _fn(_semantic=None, _sym=symbol, _rt=ret_type, _pure=is_pure):
+        return tl_core.extern_elementwise(
+            _LIB_NAME,
+            "",
+            [],
+            {(): (_sym, _rt)},
+            is_pure=_pure,
+            _semantic=_semantic,
+        )
+
+    _set_name(_fn, name, meta)
+    return _fn
+
+
+def _build_all():
+    return {
+        name: (
+            _make_extern_noargs(name, meta)
+            if not meta["args"]
+            else _make_extern(name, meta)
+        )
+        for name, meta in CCO_DEVICE_FUNCTIONS.items()
+        if meta["family"] != "sdma_fusion"
+    }
+
+
+_all_ops = _build_all()
+globals().update(_all_ops)
+
+
+def _linked_bitcode(semantic, key, bitcode):
+    """The bitcode the kernel being compiled links under extern_libs ``key``:
+    the launch's entry, else ``bitcode(arch=...)`` for the arch Triton compiles
+    for (``HIPOptions.arch``, which ``TRITON_OVERRIDE_ARCH`` sets), not this
+    machine's."""
+    options = getattr(getattr(semantic, "builder", None), "options", None)
+    path = dict(getattr(options, "extern_libs", None) or ()).get(key)
+    return path if path else bitcode(arch=getattr(options, "arch", None))
+
+
+def _make_fusion_extern(spec, *, prefix="", bitcode=None, version=FUSION_ABI_VERSION):
+    """Keyword-only call of fusion hook ``spec``, symbol ``prefix`` +
+    ``cco_fusion_<name>``, defined in ``bitcode`` (a callable returning its
+    path for ``arch=``; None: the cco device bitcode).
+
+    As in :mod:`mori.ir.triton.cco.ops`: the keywords bind while the kernel
+    compiles, so the kernel calls the positional extern, and each call first
+    checks the ABI version of the bitcode the kernel links.
+    """
+    name = f"fusion_{spec.name}"
+    meta = {
+        "symbol": prefix + spec.symbol,
+        "args": list(spec.types),
+        "ret": spec.ret,
+        "pure": spec.pure,
+    }
+    raw = _make_extern(name, meta)
+    if bitcode is None:
+
+        def bitcode(arch=None):
+            from mori.cco.device.bitcode import find_cco_bitcode
+
+            return find_cco_bitcode(arch=arch)
+
+    key = prefix or _LIB_KEY
+
+    @gl_core.builtin
+    def _fn(*args, _semantic=None, **kwargs):
+        if args:
+            raise TypeError(f"{name} takes keyword arguments only: {spec.describe()}")
+        linked = _linked_bitcode(_semantic, key, bitcode)
+        _check_fusion_bitcode(linked, prefix=prefix, version=version)
+        values = _bind_fusion(spec, kwargs, unwrap=tl_core._unwrap_if_constexpr)
+        return raw(*values, _semantic=_semantic)
+
+    _set_name(_fn, name, meta)
+    _fn.__doc__ = f"Keyword-only Gluon call of {spec.describe()}."
+    if hasattr(_fn, "fn"):
+        _fn.fn.__doc__ = _fn.__doc__
+    return _fn
+
+
+def fusion_module(
+    hooks, *, prefix="", bitcode=None, version=FUSION_ABI_VERSION, name=None
+):
+    """A module of ``fusion_<name>`` for every hook in ``hooks`` ({name:
+    HookSpec}), calling ``prefix + cco_fusion_<name>``: what
+    ``mori.cco.device.fusion.HookLibrary.gluon`` hands a Gluon kernel in place
+    of this module. A module, because a Gluon kernel may read a global only if
+    it is a module (or a constexpr, or a JIT function)."""
+    mod = types.ModuleType(name or f"mori_fusion_hooks_gluon_{prefix or 'cco'}")
+    for hook, spec in hooks.items():
+        setattr(
+            mod,
+            f"fusion_{hook}",
+            _make_fusion_extern(spec, prefix=prefix, bitcode=bitcode, version=version),
+        )
+    return mod
+
+
+_fusion_ops = {
+    f"fusion_{hook}": _make_fusion_extern(spec) for hook, spec in _FUSION_HOOKS.items()
+}
+globals().update(_fusion_ops)
+
+__all__ = (
+    list(_all_ops)
+    + list(_fusion_ops)
+    + [
+        "fusion_module",
+        "CoopScope",
+        "SignalOp",
+        "ThreadMode",
+        "Team",
+        "GdaDoorbell",
+        "GdaFlags",
+        "SdmaOptFlags",
+        "SdmaFlags",
+    ]
+)
