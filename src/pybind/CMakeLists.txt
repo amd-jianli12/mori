@@ -82,7 +82,7 @@ if(BUILD_UMBP)
 endif()
 
 if(BUILD_XLA_FFI_OPS)
-  target_sources(mori_pybinds PRIVATE pybind_xla_ffi_ops.cpp)
+  target_sources(mori_pybinds PRIVATE pybind_xla_ffi_ops.cpp pybind_xla_ffi_gluon.cpp)
 
   if(NOT XLA_FFI_INCLUDE_DIR AND DEFINED ENV{XLA_FFI_INCLUDE_DIR})
     set(XLA_FFI_INCLUDE_DIR "$ENV{XLA_FFI_INCLUDE_DIR}")

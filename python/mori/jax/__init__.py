@@ -21,10 +21,30 @@
 # SOFTWARE.
 
 import jax  # noqa: F401
-from mori.cpp import mori_ep_handler, mori_ep_type_info, preload_kernels
+from mori.cpp import (
+    mori_ep_handler,
+    mori_ep_type_info,
+    mori_gluon_cco_handler,
+    mori_gluon_chain_handler,
+    mori_gluon_chain_type_info,
+    mori_gluon_handler,
+    mori_gluon_type_info,
+    preload_kernels,
+)
 from .ops import *
 
 # note this used to work for jax-0.7.1
 # jax.ffi.register_ffi_type_id("mori_ep", mori_ep_type_id(), platform="ROCM")
 jax.ffi.register_ffi_type("mori_ep", mori_ep_type_info(), platform="ROCM")
 jax.ffi.register_ffi_target("mori_ep", mori_ep_handler(), platform="ROCM")
+jax.ffi.register_ffi_type("mori_gluon_call", mori_gluon_type_info(), platform="ROCM")
+jax.ffi.register_ffi_target("mori_gluon_call", mori_gluon_handler(), platform="ROCM")
+jax.ffi.register_ffi_target(
+    "mori_gluon_cco_call", mori_gluon_cco_handler(), platform="ROCM"
+)
+jax.ffi.register_ffi_type(
+    "mori_gluon_cco_chain", mori_gluon_chain_type_info(), platform="ROCM"
+)
+jax.ffi.register_ffi_target(
+    "mori_gluon_cco_chain", mori_gluon_chain_handler(), platform="ROCM"
+)
