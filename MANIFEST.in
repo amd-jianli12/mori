@@ -15,6 +15,7 @@ graft tools/xgmi_netmon
 global-exclude __pycache__ *.py[cod]
 recursive-include python *.py *.md *.bc *.json *.sh *.csv
 prune python/mori/cco/device/aot
+prune python/mori/ops/_gluon_gemm/aot
 include pyproject.toml
 include setup.py
 include LICENSE

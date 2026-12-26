@@ -1061,6 +1061,7 @@ class CMakeBuild(build_ext):
         # the library behind them has queues.
         _write_cco_build_flags(root_dir, sdma=BUILD_CCO_SDMA.upper() == "ON")
         _build_cco_bitcode(root_dir)
+        _build_gluon_code_objects(root_dir)
         _write_rocm_build_info(root_dir)
 
         if os.environ.get("MORI_SKIP_PRECOMPILE", "").lower() not in (
@@ -1069,6 +1070,41 @@ class CMakeBuild(build_ext):
             "on",
         ):
             _try_precompile(root_dir)
+
+
+def _build_gluon_code_objects(root_dir: Path) -> None:
+    """MORI_GLUON_AOT_ARCHS: compile the fused operators' support matrix into the
+    package (python -m mori.ops._gluon_gemm.aot), so mori.jax's operators and the
+    XLA pass's calls load code objects rather than compile them on first use.
+
+    Runs on the tree being built, after the extension and the cco bitcode: needs
+    Triton at the pinned version and the cco device library. A failure fails the
+    build.
+    """
+    archs = [
+        a for a in re.split(r"[;,\s]+", os.environ.get("MORI_GLUON_AOT_ARCHS", "")) if a
+    ]
+    if not archs:
+        return
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (str(root_dir / "python"), env.get("PYTHONPATH")) if p
+    )
+    out = root_dir / "python" / "mori" / "ops" / "_gluon_gemm" / "aot"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mori.ops._gluon_gemm.aot",
+            "--arch",
+            *archs,
+            "--out",
+            str(out),
+            "--clean",
+        ],
+        env=env,
+        check=True,
+    )
 
 
 def _try_precompile(root_dir: Path) -> None:
@@ -1302,6 +1338,9 @@ if _env_flag("BUILD_UMBP_SPDK", "OFF"):
 # The cco device bitcode ships only in a build that asks for it (_build_cco_bitcode).
 _SHIP_CCO_BITCODE = bool(os.environ.get("MORI_CCO_AOT_ARCHS", "").strip())
 _CCO_BITCODE_FILES = ["aot/*/*/*.bc", "aot/*/*/*.ll", "aot/*/*/*.txt"]
+# So do the fused operators' code objects (_build_gluon_code_objects).
+_SHIP_GLUON_CODE_OBJECTS = bool(os.environ.get("MORI_GLUON_AOT_ARCHS", "").strip())
+_GLUON_CODE_OBJECT_FILES = ["aot/*/*/*/*.hsaco", "aot/*/*/*/*.json"]
 
 setup(
     packages=find_packages(where="python"),
@@ -1310,6 +1349,9 @@ setup(
         "mori": mori_package_data,
         "mori.cco": ["*.pxd"],
         "mori.cco.device": _CCO_BITCODE_FILES if _SHIP_CCO_BITCODE else [],
+        "mori.ops._gluon_gemm": (
+            _GLUON_CODE_OBJECT_FILES if _SHIP_GLUON_CODE_OBJECTS else []
+        ),
         "mori.ir": ["*.bc"],
         "mori.tools": ["*.sh"],
     },
@@ -1318,6 +1360,9 @@ setup(
         # A build left in the tree by `python -m mori.cco.device.aot` ships only
         # when asked (MANIFEST.in prunes it from the sdist as well).
         "mori.cco.device": [] if _SHIP_CCO_BITCODE else ["*.bc", *_CCO_BITCODE_FILES],
+        "mori.ops._gluon_gemm": (
+            [] if _SHIP_GLUON_CODE_OBJECTS else _GLUON_CODE_OBJECT_FILES
+        ),
     },
     cmdclass={
         "build_ext": CMakeBuild,
